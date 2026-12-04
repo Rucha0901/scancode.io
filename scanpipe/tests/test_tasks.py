@@ -136,3 +136,75 @@ class ScanPipeTasksTest(TestCase):
         # This time trigger_on_each_run is True
         self.assertEqual(2, mock_post.call_count)
         self.assertEqual(2, project2.webhookdeliveries.count())
+
+    @override_settings(SCANPIPE={"ASYNC": False})
+    @mock.patch("scanpipe.pipes.fetch.send_safe_request")
+    @mock.patch("scanpipe.pipelines.Pipeline.execute")
+    def test_scanpipe_tasks_execute_pipeline_task_subscriptions_on_failure(
+        self, mock_execute, mock_post
+    ):
+        project = Project.objects.create(name="my_project")
+        project.add_webhook_subscription(target_url="https://localhost")
+        run_p1 = project.add_pipeline("do_nothing")
+        run_p2 = project.add_pipeline("do_nothing")
+
+        mock_post.return_value = mock.Mock(status_code=200, text="Ok")
+        mock_execute.return_value = 1, "error"
+
+        tasks.execute_pipeline_task(run_p1.pk)
+        mock_execute.assert_called_once()
+        run_p2.refresh_from_db()
+        self.assertIsNone(run_p2.task_exitcode)
+        self.assertEqual(1, mock_post.call_count)
+        self.assertEqual(1, project.webhookdeliveries.count())
+
+        # Also deliver default webhooks when start_next_run=False
+        project2 = Project.objects.create(name="my_project2")
+        project2.add_webhook_subscription(target_url="https://localhost")
+        run2_p1 = project2.add_pipeline("do_nothing")
+        run2_p2 = project2.add_pipeline("do_nothing")
+
+        mock_post.reset_mock()
+        mock_execute.reset_mock()
+        mock_execute.return_value = 0, ""
+        tasks.execute_pipeline_task(run2_p1.pk, start_next_run=False)
+        mock_execute.assert_called_once()
+        run2_p2.refresh_from_db()
+        self.assertIsNone(run2_p2.task_exitcode)
+        self.assertEqual(1, mock_post.call_count)
+        self.assertEqual(1, project2.webhookdeliveries.count())
+
+    @mock.patch("scanpipe.pipes.fetch.send_safe_request")
+    def test_scanpipe_tasks_report_failure_delivers_subscriptions(self, mock_post):
+        project = Project.objects.create(name="my_project")
+        project.add_webhook_subscription(target_url="https://localhost")
+        run = project.add_pipeline("do_nothing")
+        project.add_pipeline("do_nothing")
+
+        mock_post.return_value = mock.Mock(status_code=200, text="Ok")
+        job = mock.Mock(id=run.pk)
+
+        tasks.report_failure(
+            job=job,
+            connection=None,
+            type=RuntimeError,
+            value=RuntimeError("boom"),
+            traceback="traceback",
+        )
+
+        run.refresh_from_db()
+        self.assertEqual(1, run.task_exitcode)
+        self.assertIn("value=boom", run.task_output)
+        self.assertEqual(1, mock_post.call_count)
+        self.assertEqual(1, project.webhookdeliveries.count())
+
+        # Missing Run should return without raising or delivering webhooks
+        mock_post.reset_mock()
+        tasks.report_failure(
+            job=mock.Mock(id="00000000-0000-0000-0000-000000000000"),
+            connection=None,
+            type=RuntimeError,
+            value=RuntimeError("boom"),
+            traceback="traceback",
+        )
+        mock_post.assert_not_called()
